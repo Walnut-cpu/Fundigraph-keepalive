@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""FundiGraph keep-alive.
+
+Two tasks:
+  aura  - check the Neo4j Aura instance in the configured project and resume it
+          if it is paused / suspended (no-op when it is already running).
+  site  - request the Render-hosted site and retry until it answers with a
+          healthy response, so the page is warm and accessible.
+
+Usage:
+  python keepalive.py all|aura|site
+
+Only the Python standard library is used, so no pip install is required.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# --------------------------------------------------------------------------- #
+# Configuration (override through environment variables / repo variables)
+# --------------------------------------------------------------------------- #
+
+AURA_API = "https://api.neo4j.io"
+AURA_TOKEN_URL = f"{AURA_API}/oauth/token"
+AURA_INSTANCES_URL = f"{AURA_API}/v1/instances"
+
+DEFAULT_PROJECT_ID = "10b1b43b-f017-4800-8f8a-a93d16c557a6"
+DEFAULT_SITE_URL = "https://fundigraph-github-io-dm25.onrender.com/"
+DEFAULT_SITE_EXPECT_TEXT = "FundiGraph"
+
+AURA_WAIT_SECONDS = int(os.environ.get("AURA_WAIT_SECONDS") or "600")
+AURA_POLL_SECONDS = int(os.environ.get("AURA_POLL_SECONDS") or "10")
+
+SITE_ATTEMPTS = int(os.environ.get("SITE_ATTEMPTS") or "4")
+SITE_RETRY_DELAY = int(os.environ.get("SITE_RETRY_DELAY_SECONDS") or "15")
+SITE_TIMEOUT = int(os.environ.get("SITE_TIMEOUT_SECONDS") or "60")
+
+# Statuses that mean "the instance is not usable right now but is on its way".
+TRANSIENT_STATUSES = {"resuming", "restoring", "creating", "updating"}
+# Statuses that mean "definitely broken, stop waiting".
+DEAD_STATUSES = {"failed", "destroyed", "terminated", "deleting"}
+
+
+# --------------------------------------------------------------------------- #
+# Logging helpers (GitHub Actions annotations + plain stdout)
+# --------------------------------------------------------------------------- #
+
+
+def _escape(message: str) -> str:
+    return message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def notice(message: str) -> None:
+    print(f"::notice::{_escape(message)}", flush=True)
+
+
+def warning(message: str) -> None:
+    print(f"::warning::{_escape(message)}", flush=True)
+
+
+def error(message: str) -> None:
+    print(f"::error::{_escape(message)}", flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# Tiny HTTP helper
+# --------------------------------------------------------------------------- #
+
+
+def http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: int = 60,
+) -> tuple[int, bytes]:
+    """Perform an HTTP request and return (status_code, body).
+
+    HTTP error statuses are returned instead of raised so callers can decide
+    whether to retry.
+    """
+    request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read()
+        except Exception:  # pragma: no cover - defensive
+            body = b""
+        return exc.code, body
+
+
+# --------------------------------------------------------------------------- #
+# Neo4j Aura
+# --------------------------------------------------------------------------- #
+
+
+def aura_token(client_id: str, client_secret: str) -> str:
+    """Exchange Aura API credentials for an OAuth bearer token."""
+    credentials = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+    status, body = http_request(
+        AURA_TOKEN_URL,
+        method="POST",
+        headers={
+            "Authorization": f"Basic {credentials}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        data=b"grant_type=client_credentials",
+    )
+    if status != 200:
+        raise RuntimeError(f"Aura token request failed: HTTP {status}: {body[:300]!r}")
+    return json.loads(body)["access_token"]
+
+
+def aura_call(token: str, method: str, path: str) -> dict:
+    """Call an Aura API endpoint and return the decoded JSON payload."""
+    status, body = http_request(
+        AURA_API + path,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        data=b"" if method == "POST" else None,
+    )
+    if status not in (200, 202, 204):
+        raise RuntimeError(f"Aura API {method} {path} -> HTTP {status}: {body[:300]!r}")
+    if not body:
+        return {}
+    return json.loads(body)
+
+
+def get_instances(token: str, project_id: str, instance_id: str) -> list[dict]:
+    """Return the target instance(s): by explicit id, or everything in the project.
+
+    Note: the list endpoint (GET /v1/instances) does NOT include the `status`
+    field. We therefore fetch each instance individually to obtain its real
+    current status; otherwise a running instance would be misread as unknown
+    and resume would be called unnecessarily.
+    """
+    if instance_id:
+        payload = aura_call(token, "GET", f"/v1/instances/{instance_id}")
+        return [payload["data"]]
+
+    query = urllib.parse.urlencode({"tenantId": project_id})
+    payload = aura_call(token, "GET", f"/v1/instances?{query}")
+    summaries = payload.get("data") or []
+
+    detailed: list[dict] = []
+    for summary in summaries:
+        iid = summary.get("id")
+        if not iid:
+            detailed.append(summary)
+            continue
+        try:
+            full = aura_call(token, "GET", f"/v1/instances/{iid}")
+            detailed.append(full.get("data") or summary)
+        except RuntimeError as exc:
+            # Keep the summary if the detail call fails; status stays unknown.
+            log(f"[aura] 无法获取实例 {iid} 的详细信息: {exc}")
+            detailed.append(summary)
+    return detailed
+
+
+def wait_until_running(token: str, instance_id: str, name: str) -> bool:
+    """Poll the instance until it reports status=running (or we run out of time)."""
+    deadline = time.time() + AURA_WAIT_SECONDS
+    last_status: str | None = None
+
+    while time.time() < deadline:
+        instance = aura_call(token, "GET", f"/v1/instances/{instance_id}")["data"]
+        status = instance.get("status", "unknown")
+
+        if status != last_status:
+            log(f"[aura] 实例 {name} 状态: {status}")
+            last_status = status
+
+        if status == "running":
+            notice(f"Neo4j Aura 实例 {name} 已处于运行状态 (running)。")
+            return True
+
+        if status in DEAD_STATUSES:
+            error(f"Neo4j Aura 实例 {name} 状态异常: {status}，请到 console.neo4j.io 手动检查。")
+            return False
+
+        time.sleep(AURA_POLL_SECONDS)
+
+    error(
+        f"等待 Neo4j Aura 实例 {name} 启动超时（{AURA_WAIT_SECONDS}s，最后状态: {last_status}）。"
+    )
+    return False
+
+
+def ensure_aura_running() -> bool:
+    """Resume the Aura instance if it is not running. Returns True on success."""
+    client_id = (os.environ.get("AURA_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("AURA_CLIENT_SECRET") or "").strip()
+    project_id = (os.environ.get("AURA_PROJECT_ID") or DEFAULT_PROJECT_ID).strip()
+    instance_id = (os.environ.get("AURA_INSTANCE_ID") or "").strip()
+
+    if not client_id or not client_secret:
+        error(
+            "未配置 AURA_CLIENT_ID / AURA_CLIENT_SECRET，无法检查或启动 Neo4j Aura 实例。"
+            "请在仓库 Settings → Secrets and variables → Actions 中添加这两个 secret。"
+        )
+        return False
+
+    token = aura_token(client_id, client_secret)
+    instances = get_instances(token, project_id, instance_id)
+
+    if not instances:
+        error(f"在项目 {project_id} 下没有找到任何 Neo4j Aura 实例。")
+        return False
+
+    all_ok = True
+
+    for instance in instances:
+        iid = instance.get("id", "")
+        name = instance.get("name") or iid or "unknown"
+        status = instance.get("status", "unknown")
+        log(f"[aura] 实例 {name} ({iid}) 当前状态: {status}")
+
+        if status == "running":
+            notice(f"Neo4j Aura 实例 {name} 已在运行，无需操作。")
+            continue
+
+        if status not in TRANSIENT_STATUSES:
+            # paused / suspended / stopped / anything else -> ask Aura to resume.
+            log(f"[aura] 实例 {name} 未在运行（{status}），调用 resume ...")
+            try:
+                aura_call(token, "POST", f"/v1/instances/{iid}/resume")
+            except RuntimeError as exc:
+                error(
+                    f"恢复 Neo4j Aura 实例 {name} 失败: {exc}。"
+                    "如果是计费或账户问题，请到 console.neo4j.io 手动处理。"
+                )
+                all_ok = False
+                continue
+            log(f"[aura] 已提交 resume 请求，等待实例变为 running ...")
+
+        if not wait_until_running(token, iid, name):
+            all_ok = False
+
+    return all_ok
+
+
+# --------------------------------------------------------------------------- #
+# Render site ping
+# --------------------------------------------------------------------------- #
+
+
+def check_site() -> bool:
+    """GET the site with retries until it responds with HTTP 200 and real content."""
+    url = (os.environ.get("SITE_URL") or DEFAULT_SITE_URL).strip()
+    expect_text = (os.environ.get("SITE_EXPECT_TEXT") or DEFAULT_SITE_EXPECT_TEXT).strip()
+    if expect_text == "-":
+        expect_text = ""
+
+    for attempt in range(1, SITE_ATTEMPTS + 1):
+        started = time.time()
+        status: int | None = None
+        body = b""
+        failure = ""
+
+        try:
+            status, body = http_request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; FundiGraphKeepalive/1.0)",
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Cache-Control": "no-cache",
+                },
+                timeout=SITE_TIMEOUT,
+            )
+        except Exception as exc:  # network error / timeout
+            failure = f"{type(exc).__name__}: {exc}"
+
+        elapsed = time.time() - started
+
+        if not failure and status == 200 and body:
+            if not expect_text or expect_text.encode("utf-8") in body:
+                notice(
+                    f"站点访问正常: {url} -> HTTP 200, {len(body)} 字节, "
+                    f"耗时 {elapsed:.1f}s（第 {attempt}/{SITE_ATTEMPTS} 次尝试）。"
+                )
+                return True
+            failure = f"HTTP 200 但页面中缺少预期内容 {expect_text!r}"
+        elif not failure:
+            failure = f"HTTP {status}, {len(body)} 字节"
+
+        log(f"[site] 第 {attempt}/{SITE_ATTEMPTS} 次尝试失败: {failure}（耗时 {elapsed:.1f}s）")
+
+        if attempt < SITE_ATTEMPTS:
+            log(f"[site] {SITE_RETRY_DELAY}s 后重试 ...")
+            time.sleep(SITE_RETRY_DELAY)
+
+    error(f"站点 {url} 连续 {SITE_ATTEMPTS} 次访问失败，请检查 Render 服务状态。")
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+
+def main(argv: list[str]) -> int:
+    task = (argv[1] if len(argv) > 1 else "all").strip().lower()
+    if task not in ("all", "aura", "site"):
+        error(f"未知任务: {task!r}，可选值为 all / aura / site。")
+        return 2
+
+    results: dict[str, bool] = {}
+
+    if task in ("all", "aura"):
+        log("=== 任务: 检查并启动 Neo4j Aura 实例 ===")
+        try:
+            results["aura"] = ensure_aura_running()
+        except Exception as exc:
+            error(f"Neo4j Aura 任务异常: {type(exc).__name__}: {exc}")
+            results["aura"] = False
+
+    if task in ("all", "site"):
+        log("=== 任务: 检查 Render 站点可访问性 ===")
+        try:
+            results["site"] = check_site()
+        except Exception as exc:
+            error(f"站点检查任务异常: {type(exc).__name__}: {exc}")
+            results["site"] = False
+
+    log("=== 结果汇总 ===")
+    for name, ok in results.items():
+        log(f"  {name}: {'OK' if ok else 'FAILED'}")
+
+    return 0 if all(results.values()) else 1
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main(sys.argv))

@@ -1,8 +1,8 @@
 name: FundiGraph Keepalive
 
 # GitHub Actions 的 cron 使用 UTC 时间；北京时间 = UTC+8（无夏令时）。
-#   00:00 UTC = 北京时间 08:00 -> 启动 Neo4j Aura（如已暂停）+ 唤醒 Render 站点 + 登录管理员账号
-#   12:00 UTC = 北京时间 20:00 -> 唤醒 Render 站点 + 登录管理员账号
+#   00:00 UTC = 北京时间 08:00 -> 启动 Neo4j Aura（如已暂停）+ 唤醒两个站点 + 登录 Studio 管理员账号
+#   12:00 UTC = 北京时间 20:00 -> 唤醒两个站点 + 登录 Studio 管理员账号
 on:
   schedule:
     - cron: "0 0 * * *"
@@ -49,8 +49,12 @@ jobs:
           # 可选：仓库 Variables，不配置则使用脚本内默认值
           AURA_PROJECT_ID: ${{ vars.AURA_PROJECT_ID }}
           AURA_INSTANCE_ID: ${{ vars.AURA_INSTANCE_ID }}
+          # 站点一：FundiGraph Studio (RAG)，带登录
           SITE_URL: ${{ vars.SITE_URL }}
           SITE_EXPECT_TEXT: ${{ vars.SITE_EXPECT_TEXT }}
+          # 站点二：原版 FundiGraph 浏览站，仅检查可访问性
+          SITE_URL_EXTRA: ${{ vars.SITE_URL_EXTRA }}
+          SITE_EXPECT_TEXT_EXTRA: ${{ vars.SITE_EXPECT_TEXT_EXTRA }}
           # 必填：管理员账号（用于定时登录保活，在仓库 Secrets 中配置）
           ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}

@@ -1,0 +1,54 @@
+name: FundiGraph Keepalive
+
+# GitHub Actions 的 cron 使用 UTC 时间；北京时间 = UTC+8（无夏令时）。
+#   00:00 UTC = 北京时间 08:00 -> 启动 Neo4j Aura 实例（如已暂停）+ 唤醒 Render 站点
+#   12:00 UTC = 北京时间 20:00 -> 唤醒 Render 站点
+on:
+  schedule:
+    - cron: "0 0 * * *"
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "要执行的任务"
+        type: choice
+        default: all
+        options:
+          - all
+          - aura
+          - site
+
+permissions:
+  contents: read
+
+# 避免两次定时任务重叠执行
+concurrency:
+  group: fundigraph-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run keepalive
+        env:
+          # 必填：Neo4j Aura API 凭据（在仓库 Settings → Secrets and variables → Actions 中配置）
+          AURA_CLIENT_ID: ${{ secrets.AURA_CLIENT_ID }}
+          AURA_CLIENT_SECRET: ${{ secrets.AURA_CLIENT_SECRET }}
+          # 可选：仓库 Variables，不配置则使用脚本内默认值
+          AURA_PROJECT_ID: ${{ vars.AURA_PROJECT_ID }}
+          AURA_INSTANCE_ID: ${{ vars.AURA_INSTANCE_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          SITE_EXPECT_TEXT: ${{ vars.SITE_EXPECT_TEXT }}
+          # 定时触发时：00:00 UTC 跑全部任务，12:00 UTC 只检查站点；手动触发时用输入值
+          TASK: ${{ github.event_name == 'workflow_dispatch' && inputs.task || (github.event.schedule == '0 0 * * *' && 'all' || 'site') }}
+        run: python keepalive.py "$TASK"

@@ -4,8 +4,11 @@
 
 | 时间（北京时间） | UTC cron | 执行内容 |
 | --- | --- | --- |
-| 每天 08:00 | `0 0 * * *` | ① 检查 Neo4j Aura 实例，**已暂停就自动 resume 并等到 running，已在运行则跳过**；② 访问 Render 站点确认可正常打开 |
-| 每天 20:00 | `0 12 * * *` | 访问 Render 站点确认可正常打开（唤醒可能休眠的服务） |
+| 每天 08:00 | `0 0 * * *` | ① 检查 Neo4j Aura 实例，**已暂停就自动 resume 并等到 running，已在运行则跳过**；② 访问 Render 站点确认可正常打开；③ **登录管理员账号** |
+| 每天 20:00 | `0 12 * * *` | ① 访问 Render 站点确认可正常打开（唤醒可能休眠的服务）；② **登录管理员账号** |
+
+> **管理员登录保活**：每次定时都会用管理员账号调用 `/api/auth/login` 并用 `/api/auth/me` 验证会话，
+> 既能唤醒可能休眠的 Render 服务，也能产生登录事件、保持管理员会话活跃。账号密码只存在仓库 Secrets 中。
 
 > GitHub Actions 的 `schedule` 使用 **UTC** 时间，北京时间 = UTC+8，所以 08:00 / 20:00 对应 `0 0 * * *` 和 `0 12 * * *`。
 
@@ -34,6 +37,8 @@
 | --- | --- | --- |
 | `AURA_CLIENT_ID` | 是 | Aura API Client ID |
 | `AURA_CLIENT_SECRET` | 是 | Aura API Client Secret |
+| `ADMIN_USERNAME` | 是 | 管理员账号用户名（Render 上 `FUNDIGRAPH_ADMIN_USERNAME` 的值） |
+| `ADMIN_PASSWORD` | 是 | 管理员账号密码（Render 上 `FUNDIGRAPH_ADMIN_PASSWORD` 的值） |
 
 ### 3. 可选：仓库 Variables（不配置则使用脚本默认值）
 
@@ -63,9 +68,16 @@
 - 失败（含 502/503/超时，Render 冷启动常见）自动重试，共 4 次、间隔 15 秒，每次超时 60 秒；
 - 全部失败则任务失败，GitHub 会按你的通知设置发邮件提醒。
 
+**管理员登录（`keepalive.py login`）**
+
+- 用 CookieJar 向 `/api/auth/login` POST 管理员账号密码，再用 `/api/auth/me` 验证会话已建立；
+- 网络错误/Render 冷启动导致失败时自动重试，共 3 次、间隔 15 秒；
+- 账号密码从 Secrets 读取，不会写入日志或代码；
+- `site-login` 是「站点检查 + 管理员登录」的组合任务（20:00 定时使用）。
+
 ## 手动触发 / 本地运行
 
-- 手动触发：仓库 **Actions → FundiGraph Keepalive → Run workflow**，可选 `all` / `aura` / `site`。
+- 手动触发：仓库 **Actions → FundiGraph Keepalive → Run workflow**，可选 `all` / `aura` / `site` / `login` / `site-login`。
 - 本地运行（需要 Python 3.9+，无第三方依赖）：
 
 ```bash
@@ -75,6 +87,10 @@ python keepalive.py site
 # 测 Aura（需先设置环境变量）
 export AURA_CLIENT_ID=xxx AURA_CLIENT_SECRET=yyy
 python keepalive.py aura
+
+# 测管理员登录
+export ADMIN_USERNAME=你的管理员账号 ADMIN_PASSWORD=你的管理员密码 SITE_URL=https://你的站点.onrender.com
+python keepalive.py login
 ```
 
 ## 注意事项

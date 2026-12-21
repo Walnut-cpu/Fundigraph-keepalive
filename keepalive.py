@@ -16,6 +16,7 @@ Only the Python standard library is used, so no pip install is required.
 from __future__ import annotations
 
 import base64
+import http.cookiejar
 import json
 import os
 import sys
@@ -42,6 +43,11 @@ AURA_POLL_SECONDS = int(os.environ.get("AURA_POLL_SECONDS") or "10")
 SITE_ATTEMPTS = int(os.environ.get("SITE_ATTEMPTS") or "4")
 SITE_RETRY_DELAY = int(os.environ.get("SITE_RETRY_DELAY_SECONDS") or "15")
 SITE_TIMEOUT = int(os.environ.get("SITE_TIMEOUT_SECONDS") or "60")
+
+# Admin login keep-alive
+ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME") or "").strip()
+ADMIN_PASSWORD = (os.environ.get("ADMIN_PASSWORD") or "").strip()
+LOGIN_ATTEMPTS = int(os.environ.get("LOGIN_ATTEMPTS") or "3")
 
 # Statuses that mean "the instance is not usable right now but is on its way".
 TRANSIENT_STATUSES = {"resuming", "restoring", "creating", "updating"}
@@ -315,14 +321,104 @@ def check_site() -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Admin login
+# --------------------------------------------------------------------------- #
+
+
+def login_admin() -> bool:
+    """Log in as the configured admin to keep the session and the site warm.
+
+    Uses a cookie jar to hold the session cookie returned by /api/auth/login,
+    then verifies the session with /api/auth/me.
+    """
+    if not ADMIN_USERNAME or not ADMIN_PASSWORD:
+        warning(
+            "未配置 ADMIN_USERNAME / ADMIN_PASSWORD，跳过管理员登录。"
+            "请在仓库 Settings → Secrets and variables → Actions 中添加这两个 secret。"
+        )
+        return False
+
+    base_url = (os.environ.get("SITE_URL") or DEFAULT_SITE_URL).strip().rstrip("/")
+    login_url = base_url + "/api/auth/login"
+    me_url = base_url + "/api/auth/me"
+    payload = json.dumps({"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD}).encode("utf-8")
+
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        started = time.time()
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        status: int | None = None
+        body = b""
+        failure = ""
+        try:
+            req = urllib.request.Request(
+                login_url,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "Mozilla/5.0 (compatible; FundiGraphKeepalive/1.0)",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            with opener.open(req, timeout=SITE_TIMEOUT) as response:
+                status = response.status
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            try:
+                body = exc.read()
+            except Exception:
+                body = b""
+        except Exception as exc:  # network error / timeout (Render cold start)
+            failure = f"{type(exc).__name__}: {exc}"
+
+        elapsed = time.time() - started
+
+        if not failure and status == 200:
+            # Verify the session cookie actually authenticates.
+            me_ok = False
+            try:
+                me_req = urllib.request.Request(
+                    me_url,
+                    headers={"Accept": "application/json", "User-Agent": "FundiGraphKeepalive/1.0"},
+                )
+                with opener.open(me_req, timeout=SITE_TIMEOUT) as me_response:
+                    me_payload = json.loads(me_response.read())
+                    me_ok = bool(me_payload.get("authenticated"))
+            except Exception:
+                pass
+            try:
+                user = (json.loads(body).get("user") or {}).get("username") or ADMIN_USERNAME
+            except Exception:
+                user = ADMIN_USERNAME
+            notice(
+                f"管理员登录成功: {user}，会话验证={'OK' if me_ok else '未确认'}，"
+                f"耗时 {elapsed:.1f}s（第 {attempt}/{LOGIN_ATTEMPTS} 次）。"
+            )
+            return True
+
+        if not failure:
+            failure = f"HTTP {status}, {body[:200]!r}"
+        log(f"[login] 第 {attempt}/{LOGIN_ATTEMPTS} 次登录失败: {failure}（耗时 {elapsed:.1f}s）")
+        if attempt < LOGIN_ATTEMPTS:
+            log(f"[login] {SITE_RETRY_DELAY}s 后重试 ...")
+            time.sleep(SITE_RETRY_DELAY)
+
+    error(f"管理员账号登录失败（已重试 {LOGIN_ATTEMPTS} 次），请检查 ADMIN_USERNAME / ADMIN_PASSWORD。")
+    return False
+
+
+# --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
 
 
 def main(argv: list[str]) -> int:
     task = (argv[1] if len(argv) > 1 else "all").strip().lower()
-    if task not in ("all", "aura", "site"):
-        error(f"未知任务: {task!r}，可选值为 all / aura / site。")
+    if task not in ("all", "aura", "site", "login", "site-login"):
+        error(f"未知任务: {task!r}，可选值为 all / aura / site / login / site-login。")
         return 2
 
     results: dict[str, bool] = {}
@@ -335,13 +431,21 @@ def main(argv: list[str]) -> int:
             error(f"Neo4j Aura 任务异常: {type(exc).__name__}: {exc}")
             results["aura"] = False
 
-    if task in ("all", "site"):
+    if task in ("all", "site", "site-login"):
         log("=== 任务: 检查 Render 站点可访问性 ===")
         try:
             results["site"] = check_site()
         except Exception as exc:
             error(f"站点检查任务异常: {type(exc).__name__}: {exc}")
             results["site"] = False
+
+    if task in ("all", "login", "site-login"):
+        log("=== 任务: 登录管理员账号 ===")
+        try:
+            results["login"] = login_admin()
+        except Exception as exc:
+            error(f"管理员登录任务异常: {type(exc).__name__}: {exc}")
+            results["login"] = False
 
     log("=== 结果汇总 ===")
     for name, ok in results.items():

@@ -1,11 +1,14 @@
 # fundigraph-keepalive
 
-用 GitHub Actions 定时保活 FundiGraph 的两个服务（无需自己的服务器）：
+用 GitHub Actions 定时保活 FundiGraph 的**两个网页**和一个数据库实例（无需自己的服务器）：
+
+- **站点一 `SITE_URL`**：FundiGraph Studio (RAG) — `https://fundigraph-rag.onrender.com/`，带登录/聊天/问答，需要检查可访问性 + 管理员登录。
+- **站点二 `SITE_URL_EXTRA`**：原版 FundiGraph 知识图谱浏览站 — `https://fundigraph-github-io.onrender.com/`，无登录接口，仅做可访问性检查（唤醒休眠服务）。
 
 | 时间（北京时间） | UTC cron | 执行内容 |
 | --- | --- | --- |
-| 每天 08:00 | `0 0 * * *` | ① 检查 Neo4j Aura 实例，**已暂停就自动 resume 并等到 running，已在运行则跳过**；② 访问 Render 站点确认可正常打开；③ **登录管理员账号** |
-| 每天 20:00 | `0 12 * * *` | ① 访问 Render 站点确认可正常打开（唤醒可能休眠的服务）；② **登录管理员账号** |
+| 每天 08:00 | `0 0 * * *` | ① 检查 Neo4j Aura 实例，**已暂停就自动 resume 并等到 running，已在运行则跳过**；② 访问两个 Render 站点确认可正常打开；③ **登录 Studio 管理员账号** |
+| 每天 20:00 | `0 12 * * *` | ① 访问两个 Render 站点确认可正常打开（唤醒可能休眠的服务）；② **登录 Studio 管理员账号** |
 
 > **管理员登录保活**：每次定时都会用管理员账号调用 `/api/auth/login` 并用 `/api/auth/me` 验证会话，
 > 既能唤醒可能休眠的 Render 服务，也能产生登录事件、保持管理员会话活跃。账号密码只存在仓库 Secrets 中。
@@ -48,8 +51,10 @@
 | --- | --- | --- |
 | `AURA_PROJECT_ID` | `10b1b43b-f017-4800-8f8a-a93d16c557a6` | Aura 项目 ID（即 console 链接里的 project id） |
 | `AURA_INSTANCE_ID` | 空 | 指定实例 ID；留空表示检查该项目下的**所有**实例 |
-| `SITE_URL` | `https://fundigraph-github-io-dm25.onrender.com/` | 要检查的站点地址 |
-| `SITE_EXPECT_TEXT` | `FundiGraph` | 页面中应出现的文字（防止 200 空页/错误页）；设为 `-` 可关闭该检查 |
+| `SITE_URL` | `https://fundigraph-rag.onrender.com/` | 站点一：Studio (RAG) 地址，需要登录 |
+| `SITE_EXPECT_TEXT` | `FundiGraph` | Studio 页面中应出现的文字（防止 200 空页/错误页）；设为 `-` 可关闭该检查 |
+| `SITE_URL_EXTRA` | `https://fundigraph-github-io.onrender.com/` | 站点二：原版浏览站地址，仅检查可访问性；设为 `-` 可跳过 |
+| `SITE_EXPECT_TEXT_EXTRA` | `FundiGraph` | 浏览站页面中应出现的文字；设为 `-` 可关闭该检查 |
 
 ## 工作逻辑
 
@@ -64,9 +69,10 @@
 
 **Render 站点（`keepalive.py site`）**
 
+- 依次检查**两个站点**：Studio (`SITE_URL`) 和原版浏览站 (`SITE_URL_EXTRA`)；
 - 带浏览器 UA 请求站点，要求 **HTTP 200 且页面包含 `FundiGraph`**；
 - 失败（含 502/503/超时，Render 冷启动常见）自动重试，共 4 次、间隔 15 秒，每次超时 60 秒；
-- 全部失败则任务失败，GitHub 会按你的通知设置发邮件提醒。
+- 任一站点全部失败则任务失败，GitHub 会按你的通知设置发邮件提醒。
 
 **管理员登录（`keepalive.py login`）**
 

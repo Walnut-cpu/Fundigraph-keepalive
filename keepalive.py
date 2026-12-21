@@ -34,8 +34,12 @@ AURA_TOKEN_URL = f"{AURA_API}/oauth/token"
 AURA_INSTANCES_URL = f"{AURA_API}/v1/instances"
 
 DEFAULT_PROJECT_ID = "10b1b43b-f017-4800-8f8a-a93d16c557a6"
-DEFAULT_SITE_URL = "https://fundigraph-github-io-dm25.onrender.com/"
+# FundiGraph Studio (RAG) — 带登录/聊天/问答，需要检查可访问性 + 管理员登录
+DEFAULT_SITE_URL = "https://fundigraph-rag.onrender.com/"
 DEFAULT_SITE_EXPECT_TEXT = "FundiGraph"
+# 原版 FundiGraph 知识图谱浏览站 — 仅检查可访问性（无登录接口）
+DEFAULT_SITE_URL_EXTRA = "https://fundigraph-github-io.onrender.com/"
+DEFAULT_SITE_EXPECT_TEXT_EXTRA = "FundiGraph"
 
 AURA_WAIT_SECONDS = int(os.environ.get("AURA_WAIT_SECONDS") or "600")
 AURA_POLL_SECONDS = int(os.environ.get("AURA_POLL_SECONDS") or "10")
@@ -271,10 +275,20 @@ def ensure_aura_running() -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def check_site() -> bool:
-    """GET the site with retries until it responds with HTTP 200 and real content."""
-    url = (os.environ.get("SITE_URL") or DEFAULT_SITE_URL).strip()
-    expect_text = (os.environ.get("SITE_EXPECT_TEXT") or DEFAULT_SITE_EXPECT_TEXT).strip()
+def check_site(
+    url: str | None = None,
+    expect_text: str | None = None,
+    label: str = "site",
+) -> bool:
+    """GET a site with retries until it responds with HTTP 200 and real content.
+
+    When url/expect_text are omitted, they fall back to the main Studio site
+    (SITE_URL / SITE_EXPECT_TEXT). Pass explicit values to check the second site.
+    """
+    if url is None:
+        url = (os.environ.get("SITE_URL") or DEFAULT_SITE_URL).strip()
+    if expect_text is None:
+        expect_text = (os.environ.get("SITE_EXPECT_TEXT") or DEFAULT_SITE_EXPECT_TEXT).strip()
     if expect_text == "-":
         expect_text = ""
 
@@ -302,7 +316,7 @@ def check_site() -> bool:
         if not failure and status == 200 and body:
             if not expect_text or expect_text.encode("utf-8") in body:
                 notice(
-                    f"站点访问正常: {url} -> HTTP 200, {len(body)} 字节, "
+                    f"[{label}] 站点访问正常: {url} -> HTTP 200, {len(body)} 字节, "
                     f"耗时 {elapsed:.1f}s（第 {attempt}/{SITE_ATTEMPTS} 次尝试）。"
                 )
                 return True
@@ -310,14 +324,24 @@ def check_site() -> bool:
         elif not failure:
             failure = f"HTTP {status}, {len(body)} 字节"
 
-        log(f"[site] 第 {attempt}/{SITE_ATTEMPTS} 次尝试失败: {failure}（耗时 {elapsed:.1f}s）")
+        log(f"[{label}] 第 {attempt}/{SITE_ATTEMPTS} 次尝试失败: {failure}（耗时 {elapsed:.1f}s）")
 
         if attempt < SITE_ATTEMPTS:
-            log(f"[site] {SITE_RETRY_DELAY}s 后重试 ...")
+            log(f"[{label}] {SITE_RETRY_DELAY}s 后重试 ...")
             time.sleep(SITE_RETRY_DELAY)
 
-    error(f"站点 {url} 连续 {SITE_ATTEMPTS} 次访问失败，请检查 Render 服务状态。")
+    error(f"[{label}] 站点 {url} 连续 {SITE_ATTEMPTS} 次访问失败，请检查 Render 服务状态。")
     return False
+
+
+def check_site_extra() -> bool:
+    """检查第二个站点：原版 FundiGraph 知识图谱浏览站（无登录接口，仅唤醒+可访问性）。"""
+    url = (os.environ.get("SITE_URL_EXTRA") or DEFAULT_SITE_URL_EXTRA).strip()
+    expect_text = (os.environ.get("SITE_EXPECT_TEXT_EXTRA") or DEFAULT_SITE_EXPECT_TEXT_EXTRA).strip()
+    if not url or url == "-":
+        log("[graph] 未配置第二站点 SITE_URL_EXTRA，跳过。")
+        return True
+    return check_site(url=url, expect_text=expect_text, label="graph")
 
 
 # --------------------------------------------------------------------------- #
@@ -432,12 +456,19 @@ def main(argv: list[str]) -> int:
             results["aura"] = False
 
     if task in ("all", "site", "site-login"):
-        log("=== 任务: 检查 Render 站点可访问性 ===")
+        log("=== 任务: 检查 FundiGraph Studio（RAG）可访问性 ===")
         try:
             results["site"] = check_site()
         except Exception as exc:
-            error(f"站点检查任务异常: {type(exc).__name__}: {exc}")
+            error(f"Studio 站点检查任务异常: {type(exc).__name__}: {exc}")
             results["site"] = False
+
+        log("=== 任务: 检查原版 FundiGraph 浏览站可访问性 ===")
+        try:
+            results["graph"] = check_site_extra()
+        except Exception as exc:
+            error(f"FundiGraph 浏览站检查任务异常: {type(exc).__name__}: {exc}")
+            results["graph"] = False
 
     if task in ("all", "login", "site-login"):
         log("=== 任务: 登录管理员账号 ===")

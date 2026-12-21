@@ -1,0 +1,45 @@
+name: FundiGraph Keepalive
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "要执行的任务"
+        type: choice
+        default: all
+        options:
+          - all
+          - aura
+          - site
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fundigraph-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run keepalive
+        env:
+          AURA_CLIENT_ID: ${{ secrets.AURA_CLIENT_ID }}
+          AURA_CLIENT_SECRET: ${{ secrets.AURA_CLIENT_SECRET }}
+          AURA_PROJECT_ID: ${{ vars.AURA_PROJECT_ID }}
+          AURA_INSTANCE_ID: ${{ vars.AURA_INSTANCE_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          SITE_EXPECT_TEXT: ${{ vars.SITE_EXPECT_TEXT }}
+          TASK: ${{ github.event_name == 'workflow_dispatch' && inputs.task || (github.event.schedule == '0 0 * * *' && 'all' || 'site') }}
+        run: python keepalive.py "$TASK"
